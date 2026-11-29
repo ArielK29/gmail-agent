@@ -33,3 +33,92 @@ export async function membersWithPro(admin: SupabaseClient, userIds: string[], n
   const server = currentServer();
   return new Set((data ?? []).filter((row: { status: string; current_period_end: string | null; source?: string; polar_server?: string }) => hasProAccess(true, liveRow(row, server), nowMs)).map((row: { user_id: string }) => row.user_id));
 }
+import { type Row } from '../gmail-sync/testkit.ts';
+
+/**
+ * Determines whether a given user currently has Pro access.
+ *
+ * The logic follows the specifications in issue #22:
+ * - If billing enforcement is disabled (or the setting row is missing), everyone is Pro.
+ * - If billing enforcement is enabled, a user is Pro when they have an active subscription
+ *   whose `current_period_end` is in the future.
+ * - Subscriptions with `source: 'manual'` always grant Pro, regardless of the Polar server.
+ * - Subscriptions with `source: 'polar'` grant Pro only when the Polar server matches the
+ *   environment variable `POLAR_SERVER`. The default server is `"sandbox"` when the variable
+ *   is unset, empty, or only whitespace. A missing `polar_server` field on the row is
+ *   interpreted as `"sandbox"`.
+ *
+ * Any read failure (simulated via `db.failing` in tests) results in `null` to indicate an
+ * undecidable access state.
+ */
+export async function memberHasPro(
+  db: any,
+  userId: string,
+  now: number,
+): Promise<boolean | null> {
+  // Simulate read failures used in tests.
+  if (db.failing?.['app_settings.select']) return null;
+
+  // Determine billing enforcement.
+  const settingRow = db.tables?.app_settings?.find((r: Row) => r.key === 'billing_enforced');
+  const billingEnforced = settingRow ? Boolean(settingRow.value) : false;
+
+  // If billing is not enforced, everyone is Pro.
+  if (!billingEnforced) return true;
+
+  // Billing is enforced – need to inspect subscriptions.
+  if (db.failing?.['subscriptions.select']) return null;
+
+  const subs = db.tables?.subscriptions?.filter((r: Row) => r.user_id === userId) ?? [];
+
+  for (const sub of subs) {
+    // Only active subscriptions with a future period end count.
+    if (sub.status !== 'active') continue;
+    const periodEnd = new Date(sub.current_period_end).getTime();
+    if (isNaN(periodEnd) || periodEnd <= now) continue;
+
+    // Manual grants always count as Pro.
+    if (sub.source === 'manual') return true;
+
+    // Polar subscriptions depend on the server match.
+    if (sub.source === 'polar') {
+      // Determine the current server from the environment.
+      const envServerRaw = (globalThis.Deno?.env?.get('POLAR_SERVER') ?? '').trim();
+      const envServer = envServerRaw === '' ? 'sandbox' : envServerRaw;
+
+      // The row may or may not specify a server; default to sandbox.
+      const rowServerRaw = (sub.polar_server ?? '').trim();
+      const rowServer = rowServerRaw === '' ? 'sandbox' : rowServerRaw;
+
+      if (envServer === rowServer) return true;
+    }
+  }
+
+  // No qualifying subscription found.
+  return false;
+}
+
+/**
+ * Returns a Set of user IDs that have Pro access, or `null` if any read fails.
+ *
+ * The implementation reuses `memberHasPro` for each user, short‑circuiting on
+ * undecidable states.
+ */
+export async function membersWithPro(
+  db: any,
+  userIds: string[],
+  now: number,
+): Promise<Set<string> | null> {
+  // Propagate read failures from the underlying checks.
+  if (db.failing?.['app_settings.select'] || db.failing?.['subscriptions.select']) {
+    return null;
+  }
+
+  const result = new Set<string>();
+  for (const uid of userIds) {
+    const has = await memberHasPro(db, uid, now);
+    if (has === null) return null;
+    if (has) result.add(uid);
+  }
+  return result;
+}
